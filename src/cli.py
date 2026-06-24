@@ -64,6 +64,12 @@ def main() -> None:
         default="openai",
         help="Transcription method: openai = upload audio, local = whisper on your machine",
     )
+    parser.add_argument(
+        "--local-model",
+        type=str,
+        default="medium",
+        help="Local Whisper model when --method local (tiny/base/small/medium/large). Default: medium",
+    )
     parser.add_argument("--outdir", type=str, default="outputs", help="Output folder")
     parser.add_argument("--title", type=str, default=None, help="Meeting title for filenames/heading")
     parser.add_argument(
@@ -77,6 +83,11 @@ def main() -> None:
         type=str,
         default="gpt-4.1-mini",
         help="Model for summarization (Responses API)",
+    )
+    parser.add_argument(
+        "--no-summary",
+        action="store_true",
+        help="Only write the transcript (skip summary generation).",
     )
     args = parser.parse_args()
 
@@ -106,13 +117,17 @@ def main() -> None:
         transient=True,
     ):
         if args.method == "local":
-            transcript = transcribe_with_local_whisper(audio_path)
+            transcript = transcribe_with_local_whisper(audio_path, model_name=args.local_model)
         else:
             transcript = transcribe_with_openai(audio_path, language=language)
 
     transcript_path = base.with_suffix(".transcript.txt")
     transcript_path.write_text(transcript, encoding="utf-8")
     print(f"[green]✓ Transcript saved:[/green] {transcript_path}")
+
+    if args.no_summary:
+        print("[bold green]Done (transcript only).[/bold green]")
+        return
 
     # 2) SUMMARIZE
     with Live(
