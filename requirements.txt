@@ -2,6 +2,7 @@ openai>=1.12.0
 python-dotenv
 tiktoken
 rich
+watchdog
 
 # Local whisper (optional)
 openai-whisper
