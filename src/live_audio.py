@@ -54,6 +54,7 @@ class LiveSession:
         summary_min_words: int,
         language: str,
         summary_model: str,
+        prior_context: str = "",
     ) -> None:
         self.title = title
         self.device = device
@@ -64,6 +65,7 @@ class LiveSession:
         self.summary_min_words = summary_min_words
         self.language = language
         self.summary_model = summary_model
+        self._prior_context: str = prior_context.strip()
 
         self._lock = threading.Lock()
         self._transcript_parts: list[str] = []
@@ -103,6 +105,15 @@ class LiveSession:
             pass  # drop silently — queue consumer is behind
 
     def get_transcript(self) -> str:
+        """Full transcript for saving: prior context + live."""
+        with self._lock:
+            live = " ".join(self._transcript_parts)
+        if self._prior_context and live:
+            return self._prior_context + "\n\n" + live
+        return self._prior_context or live
+
+    def get_live_transcript(self) -> str:
+        """Only the portion captured this session (for display)."""
         with self._lock:
             return " ".join(self._transcript_parts)
 
@@ -192,8 +203,14 @@ class LiveSession:
 
     def _run_summarization(self) -> None:
         with self._lock:
-            transcript = " ".join(self._transcript_parts)
+            live = " ".join(self._transcript_parts)
             prev_summary = self._summary
+        # Include prior context so Claude has the full picture
+        if self._prior_context and live:
+            transcript = self._prior_context + "\n\n" + live
+        else:
+            transcript = self._prior_context or live
+        with self._lock:
             self._status = "Summarizing…"
             self._words_since_summary = 0
             self._last_summary_time = time.monotonic()
@@ -225,17 +242,26 @@ def _render(session: LiveSession) -> Layout:
         Layout(name="summary", ratio=1),
     )
 
-    transcript = session.get_transcript()
+    live = session.get_live_transcript()
     summary = session.get_summary()
     status = session.get_status()
 
-    # Show last ~2000 chars of transcript so panel doesn't scroll forever
-    if len(transcript) > 2000:
-        transcript = "…" + transcript[-2000:]
+    # Build transcript panel content
+    body = Text(overflow="fold")
+    if session._prior_context:
+        word_count = len(session._prior_context.split())
+        body.append(f"[{word_count} words of prior context]\n", style="dim italic")
+        body.append("─" * 40 + "\n", style="dim")
+    if live:
+        # Show last ~2000 chars of live portion
+        display_live = ("…" + live[-2000:]) if len(live) > 2000 else live
+        body.append(display_live)
+    elif not session._prior_context:
+        body.append("(waiting for audio…)", style="dim")
 
     layout["transcript"].update(
         Panel(
-            Text(transcript or "(waiting for audio…)", overflow="fold"),
+            body,
             title=f"[bold cyan]Transcript[/bold cyan]  [{status}]",
             border_style="cyan",
         )
@@ -322,6 +348,14 @@ def main() -> None:
         default="outputs",
         help="Output directory relative to repo root (default: outputs)",
     )
+    parser.add_argument(
+        "--context",
+        type=str,
+        default=None,
+        metavar="FILE",
+        help="Path to a prior transcript file to include as background context "
+        "for summarization (e.g. the .txt from an earlier session).",
+    )
     args = parser.parse_args()
 
     import sounddevice as sd
@@ -347,6 +381,15 @@ def main() -> None:
     transcript_path = outdir / f"{stamp}_{slug}.live_transcript.txt"
     summary_path = outdir / f"{stamp}_{slug}.live_summary.md"
 
+    # Load prior context if provided
+    prior_context = ""
+    if args.context:
+        ctx_path = Path(args.context).expanduser().resolve()
+        if not ctx_path.exists():
+            raise SystemExit(f"Context file not found: {ctx_path}")
+        prior_context = ctx_path.read_text(encoding="utf-8").strip()
+        _console.print(f"[bold]Context:[/bold] {ctx_path} ({len(prior_context.split())} words)")
+
     _console.print(f"[bold]Title:[/bold] {args.title}")
     _console.print(f"[bold]Device:[/bold] {device or 'system default'}")
     _console.print(f"[bold]Whisper:[/bold] {args.whisper_model}  |  [bold]Model:[/bold] {args.summary_model}")
@@ -370,6 +413,7 @@ def main() -> None:
         summary_min_words=args.summary_min_words,
         language=(args.language or "").strip(),
         summary_model=args.summary_model,
+        prior_context=prior_context,
     )
     session.start(whisper_model)
 
