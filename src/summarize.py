@@ -11,6 +11,20 @@ SYSTEM_STYLE = (
     "If something is unclear or missing, say so.\n"
 )
 
+LIVE_TEMPLATE = """# {title} (live)
+
+## Right now
+(1–2 sentences on the latest discussion)
+
+## Key points so far
+
+## Decisions
+
+## Action items
+
+## Open questions
+"""
+
 FINAL_TEMPLATE = """# {title}
 
 ## TL;DR (2–4 bullets)
@@ -25,6 +39,64 @@ FINAL_TEMPLATE = """# {title}
 
 ## Notable Quotes (optional — only if really useful)
 """
+
+
+def update_live_summary(
+    previous_summary: str,
+    new_transcript: str,
+    meeting_title: str,
+    model: str = "gpt-4.1-mini",
+) -> str:
+    """
+    Incrementally refresh live notes from new transcript text since the last update.
+    """
+    client = OpenAI()
+    prompt = (
+        "You are updating live class/meeting notes.\n"
+        "Merge the previous summary with ONLY the new transcript segment.\n"
+        "Keep headings exactly as in the template. Be concise and grounded in the text.\n"
+        "Do not drop still-relevant bullets from the previous summary.\n\n"
+        f"Template:\n{LIVE_TEMPLATE.format(title=meeting_title)}\n\n"
+        f"Previous summary:\n{previous_summary or '(none yet)'}\n\n"
+        f"New transcript since last update:\n{new_transcript}"
+    )
+    resp = client.responses.create(
+        model=model,
+        input=[
+            {"role": "system", "content": SYSTEM_STYLE},
+            {"role": "user", "content": prompt},
+        ],
+    )
+    return resp.output_text.strip()
+
+
+def update_live_summary_claude(
+    previous_summary: str,
+    new_transcript: str,
+    meeting_title: str,
+    model: str = "claude-sonnet-4-6",
+) -> str:
+    """Incrementally refresh live notes using the Anthropic API."""
+    import anthropic
+
+    client = anthropic.Anthropic()
+    prompt = (
+        "You are updating live meeting notes.\n"
+        "Produce an updated, condensed summary by merging the previous summary "
+        "with the new transcript below. Do not just append — actually revise and condense.\n"
+        "Keep headings exactly as in the template. Be concise and grounded in the text.\n"
+        "Do not drop still-relevant bullets from the previous summary.\n\n"
+        f"Template:\n{LIVE_TEMPLATE.format(title=meeting_title)}\n\n"
+        f"Previous summary:\n{previous_summary or '(none yet)'}\n\n"
+        f"Full transcript so far:\n{new_transcript}"
+    )
+    msg = client.messages.create(
+        model=model,
+        max_tokens=1024,
+        system=SYSTEM_STYLE,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    return msg.content[0].text.strip()
 
 
 def summarize_transcript(transcript: str, meeting_title: str, model: str = "gpt-4.1-mini") -> str:

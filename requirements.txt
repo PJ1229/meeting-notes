@@ -3,6 +3,8 @@ python-dotenv
 tiktoken
 rich
 watchdog
+sounddevice
+anthropic
 
 # Local whisper (optional)
 openai-whisper
