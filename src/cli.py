@@ -51,6 +51,47 @@ def safe_slug(s: str) -> str:
     return "".join(out).strip("_") or "meeting"
 
 
+def _run_screen_context(video_path: Path, transcript_path: Path, outdir: Path, base: Path) -> None:
+    """Pull screen grabs from an OBS video at confusing transcript segments."""
+    from screen_context import (
+        describe_frame,
+        extract_frame,
+        find_confusion_spots,
+        render_context_md,
+        video_duration_seconds,
+    )
+
+    try:
+        duration = video_duration_seconds(video_path)
+    except Exception as exc:
+        print(f"[yellow]Screen context skipped (could not read video): {exc}[/yellow]")
+        return
+
+    text = transcript_path.read_text(encoding="utf-8")
+    spots = find_confusion_spots(text, duration)
+    print(f"[bold]Screen context:[/bold] {len(spots)} confusing segment(s) found")
+
+    if not spots:
+        return
+
+    entries = []
+    for s in spots:
+        mm = int(s["timestamp"] // 60)
+        ss = int(s["timestamp"] % 60)
+        frame = outdir / f"{base.name}_ctx_{mm:02d}m{ss:02d}s.png"
+        try:
+            extract_frame(video_path, s["timestamp"], frame)
+            desc = describe_frame(frame)
+        except Exception as exc:
+            desc = f"(vision description failed: {exc})"
+        entries.append({**s, "frame": frame.name, "description": desc})
+        print(f"[green]✓[/green] {mm:02d}:{ss:02d} — {desc[:100]}…")
+
+    ctx_path = base.with_suffix(".screen_context.md")
+    ctx_path.write_text(render_context_md(entries), encoding="utf-8")
+    print(f"[green]✓ Screen context saved:[/green] {ctx_path}")
+
+
 def main() -> None:
     load_env()
 
@@ -89,6 +130,12 @@ def main() -> None:
         action="store_true",
         help="Only write the transcript (skip summary generation).",
     )
+    parser.add_argument(
+        "--screen-context",
+        action="store_true",
+        help="After transcribing, pull screen grabs from the video at confusing "
+        "transcript segments and describe them with a vision model (OBS videos).",
+    )
     args = parser.parse_args()
 
     audio_path = Path(args.audio).expanduser().resolve()
@@ -117,13 +164,16 @@ def main() -> None:
         transient=True,
     ):
         if args.method == "local":
-            transcript = transcribe_with_local_whisper(audio_path, model_name=args.local_model)
+            transcript = transcribe_with_local_whisper(audio_path, model_name=args.local_model, language=language)
         else:
             transcript = transcribe_with_openai(audio_path, language=language)
 
     transcript_path = base.with_suffix(".transcript.txt")
     transcript_path.write_text(transcript, encoding="utf-8")
     print(f"[green]✓ Transcript saved:[/green] {transcript_path}")
+
+    if args.screen_context:
+        _run_screen_context(audio_path, transcript_path, outdir, base)
 
     if args.no_summary:
         print("[bold green]Done (transcript only).[/bold green]")
