@@ -42,7 +42,7 @@ def transcribe_file(
     ensure_downloaded(audio_path)
 
     if method == "local":
-        return transcribe_with_local_whisper(audio_path, model_name=local_model)
+        return transcribe_with_local_whisper(audio_path, model_name=local_model, language=language)
 
     work_dir = temp_work_dir()
     try:
@@ -53,7 +53,7 @@ def transcribe_file(
                 text = transcribe_with_openai(part, language=language)
             except Exception as exc:
                 if "insufficient_quota" in str(exc).lower() or "429" in str(exc):
-                    return transcribe_with_local_whisper(audio_path, model_name=local_model)
+                    return transcribe_with_local_whisper(audio_path, model_name=local_model, language=language)
                 raise
             if text.strip():
                 texts.append(text.strip())

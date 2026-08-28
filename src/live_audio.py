@@ -27,7 +27,149 @@ from cli import load_env, safe_slug
 from summarize import update_live_summary_claude
 
 SAMPLE_RATE = 16_000
+# Whisper often hallucinates these on silence/noise.
+_SILENCE_HALLUCINATIONS = frozenset(
+    {
+        "you",
+        "you you",
+        "thank you",
+        "thanks for watching",
+        "subscribe",
+        "bye",
+        "okay",
+        "um",
+        "hmm",
+    }
+)
 _console = Console()
+
+
+def _rms(audio: np.ndarray) -> float:
+    if len(audio) == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
+
+
+def _normalize_audio(audio: np.ndarray, *, target_rms: float = 0.08) -> np.ndarray:
+    """Boost quiet mic input so Whisper gets usable levels."""
+    level = _rms(audio)
+    if level < 1e-6:
+        return audio
+    gain = min(target_rms / level, 25.0)
+    return np.clip(audio * gain, -1.0, 1.0).astype(np.float32)
+
+
+def _is_hallucination(text: str) -> bool:
+    cleaned = " ".join(text.lower().strip().strip(".,!?").split())
+    if not cleaned:
+        return True
+    if cleaned in _SILENCE_HALLUCINATIONS:
+        return True
+    # Repeated one-word loops on noise
+    words = cleaned.split()
+    if len(words) <= 4 and len(set(words)) == 1:
+        return True
+    return False
+
+
+def _device_default_sample_rate(device: int | None) -> int:
+    import sounddevice as sd
+
+    idx = device if device is not None else sd.default.device[0]
+    rate = sd.query_devices(idx)["default_samplerate"]
+    return int(rate)
+
+
+def _print_devices() -> None:
+    import sounddevice as sd
+
+    devices = sd.query_devices()
+    default_in, default_out = sd.default.device
+    _console.print("[bold]Input devices[/bold] (use index with --device):")
+    found_input = False
+    for i, dev in enumerate(devices):
+        if dev["max_input_channels"] > 0:
+            found_input = True
+            mark = ">" if i == default_in else " "
+            _console.print(
+                f"{mark} [cyan]{i}[/cyan] {dev['name']} "
+                f"({dev['max_input_channels']} in, {dev['max_output_channels']} out, "
+                f"{int(dev['default_samplerate'])} Hz)"
+            )
+    if not found_input:
+        _console.print("[yellow]No input devices found.[/yellow]")
+
+    _console.print("\n[bold]Output-only[/bold] (cannot capture — not valid for --device):")
+    for i, dev in enumerate(devices):
+        if dev["max_input_channels"] == 0 and dev["max_output_channels"] > 0:
+            bh = " [dim](BlackHole — reboot if you just installed)[/dim]" if "blackhole" in dev["name"].lower() else ""
+            _console.print(f"  {i} {dev['name']}{bh}")
+
+
+def _resolve_input_device(device: str | int | None) -> int | None:
+    """Resolve --device to a Core Audio input index."""
+    import sounddevice as sd
+
+    if device is None:
+        return None
+
+    if isinstance(device, int):
+        return device
+
+    try:
+        idx = int(device)
+        dev = sd.query_devices(idx)
+        if dev["max_input_channels"] < 1:
+            raise SystemExit(
+                f"Device {idx} ({dev['name']}) has no inputs. Run --list-devices."
+            )
+        return idx
+    except ValueError:
+        query = str(device).lower()
+
+    devices = sd.query_devices()
+    input_matches: list[int] = []
+    any_matches: list[int] = []
+    for i, dev in enumerate(devices):
+        if query in dev["name"].lower():
+            any_matches.append(i)
+            if dev["max_input_channels"] > 0:
+                input_matches.append(i)
+
+    if len(input_matches) == 1:
+        return input_matches[0]
+    if len(input_matches) > 1:
+        names = ", ".join(f"{i}={devices[i]['name']!r}" for i in input_matches)
+        raise SystemExit(f"Multiple input devices match {device!r}: {names}")
+
+    if any_matches:
+        names = ", ".join(f"{i}={devices[i]['name']!r}" for i in any_matches)
+        raise SystemExit(
+            f"Found {device!r} but none have inputs: {names}\n"
+            "Output-only devices cannot be used for capture."
+        )
+
+    if "blackhole" in query:
+        hal = Path("/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver")
+        if hal.exists():
+            raise SystemExit(
+                "BlackHole is installed but not available as an input device.\n\n"
+                "Fix:\n"
+                "  1. Reboot your Mac (required after `brew install blackhole-2ch`)\n"
+                "     Optional first: restart Core Audio in Terminal:\n"
+                "       sudo launchctl kickstart -kp system/com.apple.audio.coreaudiod\n"
+                "  2. Run `python src/live_audio.py --list-devices`\n"
+                "     You should see: BlackHole 2ch (2 in, 2 out)\n"
+                "  3. Audio MIDI Setup → Multi-Output Device → BlackHole + Speakers\n"
+                "  4. Zoom → Speaker → Multi-Output Device\n"
+                "  5. Re-run with `--device BlackHole --sample-rate 48000`\n\n"
+                "Until reboot, use `--device 4` (Microsoft Teams Audio) for Zoom/Teams."
+            )
+
+    raise SystemExit(
+        f"No input device matching {device!r}. Run:\n"
+        "  python src/live_audio.py --list-devices"
+    )
 
 
 def _resample(audio: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
@@ -55,6 +197,7 @@ class LiveSession:
         language: str,
         summary_model: str,
         prior_context: str = "",
+        min_rms: float = 0.004,
     ) -> None:
         self.title = title
         self.device = device
@@ -65,7 +208,9 @@ class LiveSession:
         self.summary_min_words = summary_min_words
         self.language = language
         self.summary_model = summary_model
+        self.min_rms = min_rms
         self._prior_context: str = prior_context.strip()
+        self._skip_final_summary = False
 
         self._lock = threading.Lock()
         self._transcript_parts: list[str] = []
@@ -75,6 +220,7 @@ class LiveSession:
         self._status: str = "Starting…"
         self._stop_event = threading.Event()
         self._audio_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=60)
+        self._input_rms: float = 0.0
 
     # ------------------------------------------------------------------ public
 
@@ -89,15 +235,19 @@ class LiveSession:
         self._t_trans.start()
         self._t_summ.start()
 
-    def stop(self) -> None:
+    def stop(self, *, skip_final_summary: bool = False) -> None:
+        self._skip_final_summary = skip_final_summary
         self._stop_event.set()
-        self._t_trans.join(timeout=15)
-        self._t_summ.join(timeout=15)
+        self._t_trans.join(timeout=5)
+        self._t_summ.join(timeout=3)
 
     def audio_callback(
         self, indata: np.ndarray, frames: int, time_info, status
     ) -> None:
         mono = indata[:, 0] if indata.ndim > 1 else indata
+        level = _rms(mono)
+        with self._lock:
+            self._input_rms = level
         resampled = _resample(mono.copy(), self.capture_rate, SAMPLE_RATE)
         try:
             self._audio_q.put_nowait(resampled)
@@ -125,6 +275,10 @@ class LiveSession:
         with self._lock:
             return self._status
 
+    def get_input_rms(self) -> float:
+        with self._lock:
+            return self._input_rms
+
     # ----------------------------------------------------------------- workers
 
     def _transcription_worker(self, whisper_model=None) -> None:
@@ -150,12 +304,27 @@ class LiveSession:
                 continue
 
             audio_chunk = buffer[:chunk_samples]
+            level = _rms(audio_chunk)
+
+            if level < self.min_rms:
+                with self._lock:
+                    self._status = f"Listening… (quiet — speak up or check mic, level {level:.4f})"
+                buffer = buffer[chunk_samples - overlap_samples:]
+                continue
+
+            audio_chunk = _normalize_audio(audio_chunk)
 
             with self._lock:
                 self._status = "Transcribing…"
 
             try:
-                kwargs: dict = {"fp16": False}
+                kwargs: dict = {
+                    "fp16": False,
+                    "condition_on_previous_text": False,
+                    "no_speech_threshold": 0.65,
+                    "compression_ratio_threshold": 2.2,
+                    "logprob_threshold": -1.0,
+                }
                 if self.language:
                     kwargs["language"] = self.language
                 result = model.transcribe(audio_chunk, **kwargs)
@@ -165,12 +334,16 @@ class LiveSession:
                     self._status = f"Whisper error: {exc}"
                 text = ""
 
-            if text:
+            if text and not _is_hallucination(text):
                 with self._lock:
                     self._transcript_parts.append(text)
                     word_count = len(text.split())
                     self._words_since_summary += word_count
-                    self._status = f"Listening… ({sum(len(p.split()) for p in self._transcript_parts)} words)"
+                    total = sum(len(p.split()) for p in self._transcript_parts)
+                    self._status = f"Listening… ({total} words, level {level:.3f})"
+            else:
+                with self._lock:
+                    self._status = f"Listening… (no speech detected, level {level:.3f})"
 
             # Advance buffer with overlap
             buffer = buffer[chunk_samples - overlap_samples:]
@@ -186,11 +359,12 @@ class LiveSession:
             if self._should_summarize():
                 self._run_summarization()
 
-        # Final summarization on exit
-        with self._lock:
-            has_transcript = bool(self._transcript_parts)
-        if has_transcript:
-            self._run_summarization()
+        # Final summarization on clean exit (skip if user hit Ctrl+C)
+        if not self._skip_final_summary:
+            with self._lock:
+                has_transcript = bool(self._transcript_parts)
+            if has_transcript:
+                self._run_summarization()
 
     def _should_summarize(self) -> bool:
         with self._lock:
@@ -245,6 +419,10 @@ def _render(session: LiveSession) -> Layout:
     live = session.get_live_transcript()
     summary = session.get_summary()
     status = session.get_status()
+    rms = session.get_input_rms()
+    level_pct = min(100, int(rms * 500))
+    level_bar = "█" * (level_pct // 5) + "░" * (20 - level_pct // 5)
+    mic_hint = "OK" if rms >= session.min_rms else "TOO QUIET — check mic / Zoom speaker"
 
     # Build transcript panel content
     body = Text(overflow="fold")
@@ -263,6 +441,7 @@ def _render(session: LiveSession) -> Layout:
         Panel(
             body,
             title=f"[bold cyan]Transcript[/bold cyan]  [{status}]",
+            subtitle=f"Input [{level_bar}] {mic_hint}",
             border_style="cyan",
         )
     )
@@ -300,9 +479,8 @@ def main() -> None:
     parser.add_argument(
         "--sample-rate",
         type=int,
-        default=SAMPLE_RATE,
-        help=f"Capture sample rate in Hz (default: {SAMPLE_RATE}). "
-        "BlackHole is often 44100 or 48000.",
+        default=None,
+        help="Capture sample rate in Hz (default: device's native rate, often 48000).",
     )
     parser.add_argument(
         "--chunk-secs",
@@ -330,8 +508,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--whisper-model",
-        default="medium",
-        help="Local Whisper model name: tiny/base/small/medium/large (default: medium)",
+        default="small",
+        help="Local Whisper model name: tiny/base/small/medium/large (default: small)",
     )
     parser.add_argument(
         "--language",
@@ -356,21 +534,22 @@ def main() -> None:
         help="Path to a prior transcript file to include as background context "
         "for summarization (e.g. the .txt from an earlier session).",
     )
+    parser.add_argument(
+        "--min-rms",
+        type=float,
+        default=0.004,
+        help="Skip chunks quieter than this RMS (default: 0.004). Lower if mic is very quiet.",
+    )
     args = parser.parse_args()
 
     import sounddevice as sd
 
     if args.list_devices:
-        _console.print(sd.query_devices())
+        _print_devices()
         sys.exit(0)
 
-    # Resolve device — try numeric index first, then name substring
-    device: str | int | None = args.device
-    if device is not None:
-        try:
-            device = int(device)
-        except ValueError:
-            pass  # keep as string name
+    device = _resolve_input_device(args.device)
+    capture_rate = args.sample_rate or _device_default_sample_rate(device)
 
     repo_root = Path(__file__).resolve().parent.parent
     outdir = (repo_root / args.outdir).resolve()
@@ -391,8 +570,14 @@ def main() -> None:
         _console.print(f"[bold]Context:[/bold] {ctx_path} ({len(prior_context.split())} words)")
 
     _console.print(f"[bold]Title:[/bold] {args.title}")
-    _console.print(f"[bold]Device:[/bold] {device or 'system default'}")
+    _console.print(f"[bold]Device:[/bold] {device if device is not None else 'system default'}", end="")
+    if device is not None:
+        dev_info = sd.query_devices(device)
+        _console.print(f" — {dev_info['name']}")
+    else:
+        _console.print()
     _console.print(f"[bold]Whisper:[/bold] {args.whisper_model}  |  [bold]Model:[/bold] {args.summary_model}")
+    _console.print(f"[bold]Sample rate:[/bold] {capture_rate} Hz")
     _console.print(f"[bold]Transcript:[/bold] {transcript_path}")
     _console.print(f"[bold]Summary:[/bold] {summary_path}")
     _console.print("\nLoading Whisper model…")
@@ -400,9 +585,12 @@ def main() -> None:
     import whisper
 
     whisper_model = whisper.load_model(args.whisper_model)
-    _console.print("[green]Whisper ready.[/green] Press Ctrl+C to stop.\n")
+    _console.print("[green]Whisper ready.[/green] Press Ctrl+C to stop.")
+    _console.print(
+        "[dim]Watch the input meter in the UI — bar should move when you speak. "
+        "If it says TOO QUIET, fix mic routing first.[/dim]\n"
+    )
 
-    capture_rate = args.sample_rate
     session = LiveSession(
         title=args.title,
         device=device,
@@ -414,6 +602,7 @@ def main() -> None:
         language=(args.language or "").strip(),
         summary_model=args.summary_model,
         prior_context=prior_context,
+        min_rms=args.min_rms,
     )
     session.start(whisper_model)
 
@@ -437,10 +626,12 @@ def main() -> None:
                     live.update(_render(session))
                     time.sleep(0.25)
     except KeyboardInterrupt:
-        pass
+        interrupted = True
+    else:
+        interrupted = False
 
     _console.print("\n[bold]Stopping…[/bold]")
-    session.stop()
+    session.stop(skip_final_summary=interrupted)
 
     transcript = session.get_transcript()
     summary = session.get_summary()
